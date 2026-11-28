@@ -1,0 +1,15 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+
+storage/
+*.pem
+*.key
+instance/
+.pytest_cache/
+.DS_Store
+Thumbs.db

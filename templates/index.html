@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DOCX Integrity Guard · Merkle Tree &amp; Ed25519 Forensics</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <div class="hero-left">
+        <div class="brand-mark" aria-hidden="true">✓</div>
+        <div>
+          <p class="eyebrow">OPENXML FORENSICS · SHA-256 MERKLE TREE · ED25519</p>
+          <h1>DOCX Integrity Guard</h1>
+          <p class="subhead">Component-level Word document signing, tamper localization, and Merkle proof inspection.</p>
+        </div>
+      </div>
+      <div class="hero-status">
+        {% if key_info.ready %}
+          <span class="pill pill-info" title="Ed25519 Public Key Fingerprint">Key FP: {{ key_info.fingerprint[:23] }}…</span>
+        {% else %}
+          <span class="pill pill-muted">No Key Pair Yet</span>
+        {% endif %}
+        {% if has_document %}
+          <span class="pill pill-neutral">{{ filename }}</span>
+        {% endif %}
+      </div>
+    </header>
+
+    <!-- Pipeline Tracker -->
+    <nav class="pipeline" aria-label="Verification workflow status">
+      <div class="pipe-step {% if has_document %}done{% endif %}">
+        <span class="pipe-num">01</span>
+        <div>
+          <strong>Document</strong>
+          <small>{% if has_document %}{{ original_tree.component_count }} parts · {{ (original_tree.total_bytes / 1024) | round(1) }} KB{% else %}Awaiting .docx{% endif %}</small>
+        </div>
+      </div>
+      <div class="pipe-step {% if key_info.ready %}done{% endif %}">
+        <span class="pipe-num">02</span>
+        <div>
+          <strong>Ed25519 Keys</strong>
+          <small>{% if key_info.ready %}Ready{% else %}Not generated{% endif %}</small>
+        </div>
+      </div>
+      <div class="pipe-step {% if has_signature %}done{% endif %}">
+        <span class="pipe-num">03</span>
+        <div>
+          <strong>Signed Root</strong>
+          <small>{% if has_signature %}{{ manifest.merkle_root[:12] }}…{% else %}Unsigned{% endif %}</small>
+        </div>
+      </div>
+      <div class="pipe-step {% if has_tampered %}warn{% endif %}">
+        <span class="pipe-num">04</span>
+        <div>
+          <strong>Tamper Copy</strong>
+          <small>{% if has_tampered %}Modified copy ready{% else %}Optional test{% endif %}</small>
+        </div>
+      </div>
+      <div class="pipe-step {% if verification_report %}{% if verification_report.verdict_status == 'verified' %}done{% else %}danger{% endif %}{% endif %}">
+        <span class="pipe-num">05</span>
+        <div>
+          <strong>Verification</strong>
+          <small>
+            {% if verification_report %}
+              {% if verification_report.verdict_status == 'verified' %}VALID{% else %}{{ verification_report.verdict_status | replace('_', ' ') | upper }}{% endif %}
+            {% else %}
+              Pending
+            {% endif %}
+          </small>
+        </div>
+      </div>
+    </nav>
+
+    {% if saved_documents %}
+      <section class="workspace-bar">
+        <span class="workspace-label">Saved workspace documents:</span>
+        <div class="workspace-list">
+          {% for item in saved_documents %}
+            <form action="{{ url_for('select_document', doc_id=item.doc_id) }}" method="post" class="inline-form">
+              <button type="submit" class="doc-chip {% if item.doc_id == doc_id %}active{% endif %}">
+                <span>{{ item.filename }}</span>
+                <small>{{ item.size_kb }} KB</small>
+                {% if item.has_signature %}<em class="chip-tag">Signed</em>{% endif %}
+                {% if item.has_tampered %}<em class="chip-tag warn">Tampered</em>{% endif %}
+              </button>
+            </form>
+          {% endfor %}
+        </div>
+      </section>
+    {% endif %}
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        <section class="messages" aria-live="polite">
+          {% for category, message in messages %}
+            <div class="message {{ category }}">{{ message }}</div>
+          {% endfor %}
+        </section>
+      {% endif %}
+    {% endwith %}
+
+    <!-- PRIMARY OUTPUT: VERIFICATION REPORT -->
+    {% if verification_report %}
+      <section class="panel report-panel status-{{ verification_report.verdict_status }}" id="verification-report">
+        <div class="report-hero">
+          <div class="report-badge">
+            {% if verification_report.verdict_status == 'verified' %}✓{% else %}!{% endif %}
+          </div>
+          <div class="report-headline">
+            <div class="report-kicker">VERIFICATION REPORT · {{ verification_report.target_label }}</div>
+            <h2>{{ verification_report.verdict_title }}</h2>
+            <p>{{ verification_report.verdict_summary }}</p>
+          </div>
+          <div class="report-actions">
+            <a href="{{ url_for('download_artifact', artifact='report') }}" class="btn-outline">Export JSON Report</a>
+          </div>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <span>Merkle Root Check</span>
+            <strong class="{% if verification_report.root_matches %}text-ok{% else %}text-bad{% endif %}">
+              {% if verification_report.root_matches %}EXACT MATCH{% else %}MISMATCH{% endif %}
+            </strong>
+            <small>Verified at {{ verification_report.verified_at }}</small>
+          </div>
+          <div class="metric-card">
+            <span>Ed25519 Signature</span>
+            <strong class="{% if verification_report.signature_valid %}text-ok{% else %}text-bad{% endif %}">
+              {% if verification_report.signature_valid %}VALID{% else %}INVALID{% endif %}
+            </strong>
+            <small>{{ verification_report.signature_message }}</small>
+          </div>
+          <div class="metric-card">
+            <span>Components Altered</span>
+            {% set altered_count = verification_report.summary.modified + verification_report.summary.added + verification_report.summary.removed %}
+            <strong class="{% if altered_count == 0 %}text-ok{% else %}text-bad{% endif %}">
+              {{ altered_count }} / {{ verification_report.component_count }}
+            </strong>
+            <small>
+              {{ verification_report.summary.modified }} modified ·
+              {{ verification_report.summary.added }} added ·
+              {{ verification_report.summary.removed }} removed
+            </small>
+          </div>
+          <div class="metric-card">
+            <span>Merkle Tree Depth</span>
+            <strong>{{ verification_report.tree_depth }} levels</strong>
+            <small>{{ verification_report.component_count }} leaf hashes (SHA-256)</small>
+          </div>
+        </div>
+
+        <div class="hash-compare">
+          <div class="hash-row">
+            <span class="hash-label">Signed Merkle Root (Original)</span>
+            <code class="hash-code" id="orig-root">{{ verification_report.original_root }}</code>
+            <button type="button" class="copy-btn" data-copy="{{ verification_report.original_root }}">Copy</button>
+          </div>
+          <div class="hash-row">
+            <span class="hash-label">Computed Merkle Root (Tested)</span>
+            <code class="hash-code {% if not verification_report.root_matches %}hash-mismatch{% endif %}" id="curr-root">{{ verification_report.current_root }}</code>
+            <button type="button" class="copy-btn" data-copy="{{ verification_report.current_root }}">Copy</button>
+          </div>
+          {% if verification_report.active_public_key_formatted %}
+            <div class="hash-row">
+              <span class="hash-label">Active Public Key Fingerprint</span>
+              <code class="hash-code">{{ verification_report.active_public_key_formatted }}</code>
+              <button type="button" class="copy-btn" data-copy="{{ verification_report.active_public_key_fingerprint }}">Copy</button>
+            </div>
+          {% endif %}
+        </div>
+
+        {% if verification_report.text_diffs %}
+          <div class="diff-box">
+            <h3>Detected Content Differences</h3>
+            {% for tdiff in verification_report.text_diffs %}
+              <div class="diff-file">
+                <div class="diff-file-header">Component: <code>{{ tdiff.component }}</code></div>
+                <div class="diff-lines">
+                  {% for line in tdiff.changes %}
+                    <div class="diff-line {{ line.type }}">
+                      <span class="diff-sign">{% if line.type == 'removed' %}-{% else %}+{% endif %}</span>
+                      <span>{{ line.text }}</span>
+                    </div>
+                  {% endfor %}
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </section>
+    {% elif has_signature and manifest %}
+      <section class="panel signed-banner">
+        <div class="signed-header">
+          <div>
+            <span class="pill pill-ok">SIGNED MANIFEST ACTIVE</span>
+            <h3>{{ filename }} is cryptographically signed</h3>
+            <p class="muted">Signed at {{ manifest.signed_at or 'previous session' }} · {{ manifest.component_count }} OpenXML components</p>
+          </div>
+          <div class="signed-downloads">
+            <a href="{{ url_for('download_artifact', artifact='manifest') }}" class="btn-outline">Download Manifest JSON</a>
+            <a href="{{ url_for('download_artifact', artifact='public-key') }}" class="btn-outline">Download Public Key</a>
+          </div>
+        </div>
+        <div class="hash-compare">
+          <div class="hash-row">
+            <span class="hash-label">Signed Merkle Root</span>
+            <code class="hash-code">{{ manifest.merkle_root }}</code>
+            <button type="button" class="copy-btn" data-copy="{{ manifest.merkle_root }}">Copy</button>
+          </div>
+        </div>
+      </section>
+    {% endif %}
+
+    <!-- WORKFLOW PANELS -->
+    <div class="workflow-grid">
+      <section class="panel">
+        <div class="section-heading">
+          <span class="step">01</span>
+          <div>
+            <h2>Upload Document</h2>
+            <p>Extract and inspect all OpenXML components inside a <code>.docx</code> archive.</p>
+          </div>
+        </div>
+        <form action="{{ url_for('upload') }}" method="post" enctype="multipart/form-data" class="upload-form">
+          <input type="file" name="document" accept=".docx" required>
+          <button type="submit" class="primary">Upload DOCX</button>
+        </form>
+        {% if has_document and original_tree %}
+          <div class="file-status">
+            <strong>{{ filename }}</strong> · {{ original_tree.component_count }} components ·
+            {{ (original_tree.total_bytes / 1024) | round(1) }} KB uncompressed ·
+            Root <code>{{ original_tree.root[:16] }}…</code>
+          </div>
+        {% else %}
+          <p class="muted">No active document selected. Upload a .docx file or pick one above.</p>
+        {% endif %}
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <span class="step">02</span>
+          <div>
+            <h2>Keys &amp; Digital Signature</h2>
+            <p>Generate an Ed25519 key pair and sign the computed Merkle Root.</p>
+          </div>
+        </div>
+        <div class="actions">
+          <form action="{{ url_for('generate_keys') }}" method="post">
+            <button type="submit" class="secondary">Generate / Check Keys</button>
+          </form>
+          <form action="{{ url_for('sign_document') }}" method="post">
+            <button type="submit" class="primary" {% if not has_document %}disabled{% endif %}>Sign Document</button>
+          </form>
+          {% if key_info.ready %}
+            <form action="{{ url_for('rotate_keys') }}" method="post" onsubmit="return confirm('Rotating keys will invalidate existing signatures under the old public key. Continue?');">
+              <button type="submit" class="ghost-danger">Rotate Keys</button>
+            </form>
+          {% endif %}
+        </div>
+        {% if key_info.ready %}
+          <p class="muted">Active Public Key FP: <code>{{ key_info.fingerprint }}</code></p>
+        {% else %}
+          <p class="muted">Signing generates a local Ed25519 key pair automatically if not present.</p>
+        {% endif %}
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <span class="step">03</span>
+          <div>
+            <h2>Tamper Simulation</h2>
+            <p>Alter text in a target XML component to test Merkle Tree tamper localization.</p>
+          </div>
+        </div>
+        <form action="{{ url_for('tamper_document') }}" method="post" class="tamper-form">
+          <label class="full-span">
+            Target OpenXML Component
+            <select name="component" {% if not has_document %}disabled{% endif %}>
+              {% if xml_components %}
+                {% for comp in xml_components %}
+                  <option value="{{ comp }}" {% if comp == 'word/document.xml' %}selected{% endif %}>{{ comp }}</option>
+                {% endfor %}
+              {% else %}
+                <option value="word/document.xml">word/document.xml</option>
+              {% endif %}
+            </select>
+          </label>
+          <label>
+            Text to replace
+            <input type="text" id="old-value-input" name="old_value" placeholder="Example: Vinay" required>
+          </label>
+          <label>
+            Replacement text
+            <input type="text" id="new-value-input" name="new_value" placeholder="Example: Attacker" required>
+          </label>
+          <div class="actions full-span">
+            <button type="submit" class="warning" {% if not has_document %}disabled{% endif %}>Create Tampered Copy</button>
+            {% if has_tampered %}
+              <a href="{{ url_for('download_artifact', artifact='tampered') }}" class="btn-outline">Download Tampered .docx</a>
+            {% endif %}
+          </div>
+        </form>
+
+        {% if tamper_info %}
+          <div class="file-status warn-status">
+            Tampered <code>{{ tamper_info.component }}</code>:
+            "<strong>{{ tamper_info.old_value }}</strong>" → "<strong>{{ tamper_info.new_value }}</strong>"
+            ({{ tamper_info.method | replace('_', ' ') }})
+          </div>
+        {% endif %}
+
+        {% if preview_paragraphs %}
+          <details class="preview-box">
+            <summary>Document Text Preview ({{ preview_paragraphs | length }} paragraphs) · Click to inspect text</summary>
+            <div class="preview-list">
+              {% for para in preview_paragraphs[:20] %}
+                <p class="preview-line">{{ para }}</p>
+              {% endfor %}
+            </div>
+            {% if core_entries %}
+              <div class="preview-meta">
+                <strong>docProps/core.xml metadata:</strong>
+                {% for entry in core_entries %}
+                  <code>{{ entry }}</code>
+                {% endfor %}
+              </div>
+            {% endif %}
+          </details>
+        {% endif %}
+      </section>
+
+      <section class="panel">
+        <div class="section-heading">
+          <span class="step">04</span>
+          <div>
+            <h2>Verify Integrity</h2>
+            <p>Recalculate the Merkle Root, verify Ed25519 signature, and pinpoint changes.</p>
+          </div>
+        </div>
+        <form action="{{ url_for('verify_document') }}" method="post" enctype="multipart/form-data" class="verify-form">
+          <label class="full-span">
+            Document version to verify
+            <select id="verify-version" name="version">
+              <option value="original">Original uploaded document</option>
+              <option value="tampered" {% if not has_tampered %}disabled{% endif %}>Simulated modified copy</option>
+              <option value="custom">Upload external .docx file to verify…</option>
+            </select>
+          </label>
+          <label class="full-span hidden" id="custom-file-wrap">
+            Select external .docx file
+            <input type="file" name="custom_document" accept=".docx">
+          </label>
+          <div class="actions full-span">
+            <button type="submit" class="primary" {% if not has_signature %}disabled{% endif %}>Verify Signature &amp; Tree</button>
+          </div>
+        </form>
+        {% if not has_signature %}
+          <p class="muted">Sign the uploaded document first before running verification.</p>
+        {% else %}
+          <p class="muted">Compares every component leaf hash and Merkle branch against the signed manifest.</p>
+        {% endif %}
+      </section>
+    </div>
+
+    <!-- INTERACTIVE FORENSIC OUTPUT TABS -->
+    {% if has_document and active_tree_levels %}
+      <section class="panel inspector-panel">
+        <div class="inspector-header">
+          <div>
+            <h2>Cryptographic &amp; Structural Output</h2>
+            <p class="muted">
+              {% if verification_report %}
+                Showing verified tree for <strong>{{ verification_report.target_label }}</strong>
+              {% else %}
+                Showing active Merkle Tree for <strong>{{ filename }}</strong>
+              {% endif %}
+            </p>
+          </div>
+          <div class="tab-buttons" role="tablist">
+            <button type="button" class="tab-btn active" data-tab="tab-tree">Merkle Tree</button>
+            <button type="button" class="tab-btn" data-tab="tab-components">Components ({{ active_components_table | length }})</button>
+            <button type="button" class="tab-btn" data-tab="tab-manifest">Manifest &amp; Key</button>
+          </div>
+        </div>
+
+        <!-- TAB 1: MERKLE TREE VISUALIZATION -->
+        <div class="tab-pane active" id="tab-tree">
+          <div class="tree-legend">
+            <span><i class="dot ok"></i> Intact Node</span>
+            <span><i class="dot changed"></i> Tampered / Diverged Path</span>
+            <span><i class="dot dup"></i> Odd-Node Duplication</span>
+            <span class="muted">Click any leaf node at the bottom level to inspect its Merkle Inclusion Proof.</span>
+          </div>
+
+          <div class="merkle-tree-scroll">
+            <div class="merkle-levels">
+              {% for level_nodes in active_tree_levels %}
+                {% set lvl_num = level_nodes[0].level %}
+                {% set is_root_row = loop.first %}
+                <div class="merkle-row">
+                  <div class="level-tag">
+                    {% if is_root_row %}Root (L{{ lvl_num }}){% elif loop.last %}Leaves (L0){% else %}Level {{ lvl_num }}{% endif %}
+                  </div>
+                  <div class="level-nodes">
+                    {% for node in level_nodes %}
+                      {% if node.level == 0 %}
+                        <button
+                          type="button"
+                          class="tree-node leaf {% if node.changed %}changed{% endif %}"
+                          data-leaf-index="{{ node.index }}"
+                          data-leaf-name="{{ node.label }}"
+                          data-leaf-hash="{{ node.hash }}"
+                          title="{{ node.label }}&#10;Leaf Hash: {{ node.hash }}">
+                          <span class="node-title">{{ node.label }}</span>
+                          <code class="node-hash">{{ node.short_hash }}…</code>
+                        </button>
+                      {% else %}
+                        <div
+                          class="tree-node {% if is_root_row %}root-node{% endif %} {% if node.changed %}changed{% endif %} {% if node.is_duplicated %}duplicated{% endif %}"
+                          title="{{ node.label }}&#10;Hash: {{ node.hash }}{% if node.baseline_hash and node.changed %}&#10;Baseline: {{ node.baseline_hash }}{% endif %}">
+                          <span class="node-title">
+                            {{ node.label }}
+                            {% if node.is_duplicated %}<em>dup</em>{% endif %}
+                          </span>
+                          <code class="node-hash">{{ node.short_hash }}…</code>
+                        </div>
+                      {% endif %}
+                    {% endfor %}
+                  </div>
+                </div>
+              {% endfor %}
+            </div>
+          </div>
+
+          <div class="proof-drawer hidden" id="proof-drawer">
+            <div class="proof-header">
+              <div>
+                <h4>Merkle Inclusion Proof · <code id="proof-leaf-name"></code></h4>
+                <p class="muted">Leaf Hash: <code id="proof-leaf-hash"></code></p>
+              </div>
+              <button type="button" class="copy-btn" id="close-proof">Close</button>
+            </div>
+            <div id="proof-steps" class="proof-steps"></div>
+          </div>
+        </div>
+
+        <!-- TAB 2: COMPONENT HASHES TABLE -->
+        <div class="tab-pane" id="tab-components">
+          <div class="table-toolbar">
+            <input type="search" id="component-filter" placeholder="Filter components (e.g. word/, document.xml, core.xml)…" aria-label="Filter OpenXML components">
+          </div>
+          <div class="table-wrap">
+            <table class="comp-table" id="comp-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>OpenXML Component</th>
+                  <th>Status</th>
+                  <th>Size (Bytes)</th>
+                  <th>Content SHA-256</th>
+                  <th>Leaf Hash</th>
+                  <th>Proof</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for comp in active_components_table %}
+                  <tr class="comp-row status-row-{{ comp.status }}">
+                    <td>{{ comp.current_index if comp.current_index is not none else '—' }}</td>
+                    <td><code>{{ comp.name }}</code></td>
+                    <td><span class="status-pill {{ comp.status }}">{{ comp.status | upper }}</span></td>
+                    <td>
+                      {% if comp.old_size is not none and comp.new_size is not none and comp.old_size != comp.new_size %}
+                        <span class="text-bad">{{ comp.old_size }} → {{ comp.new_size }}</span>
+                      {% else %}
+                        {{ comp.new_size if comp.new_size is not none else comp.old_size }}
+                      {% endif %}
+                    </td>
+                    <td>
+                      {% set sha = comp.new_sha256 or comp.old_sha256 %}
+                      <code title="{{ sha }}">{{ sha[:14] if sha else '—' }}…</code>
+                    </td>
+                    <td>
+                      {% set lh = comp.new_leaf_hash or comp.old_leaf_hash %}
+                      <code title="{{ lh }}">{{ lh[:14] if lh else '—' }}…</code>
+                    </td>
+                    <td>
+                      {% if comp.current_index is not none %}
+                        <button type="button" class="mini-btn inspect-proof-btn" data-leaf-index="{{ comp.current_index }}" data-leaf-name="{{ comp.name }}" data-leaf-hash="{{ comp.new_leaf_hash }}">Inspect</button>
+                      {% else %}
+                        —
+                      {% endif %}
+                    </td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- TAB 3: JSON MANIFEST & PUBLIC KEY -->
+        <div class="tab-pane" id="tab-manifest">
+          <div class="artifact-actions">
+            {% if has_signature %}
+              <a href="{{ url_for('download_artifact', artifact='manifest') }}" class="btn-outline">Download Manifest JSON</a>
+            {% endif %}
+            {% if key_info.ready %}
+              <a href="{{ url_for('download_artifact', artifact='public-key') }}" class="btn-outline">Download Public Key (.pem)</a>
+            {% endif %}
+            {% if verification_report %}
+              <a href="{{ url_for('download_artifact', artifact='report') }}" class="btn-outline">Download Verification Report (.json)</a>
+            {% endif %}
+            {% if has_tampered %}
+              <a href="{{ url_for('download_artifact', artifact='tampered') }}" class="btn-outline">Download Tampered DOCX</a>
+            {% endif %}
+          </div>
+          <div class="artifact-grid">
+            <div>
+              <h4>Signed Manifest JSON</h4>
+              {% if manifest_json %}
+                <pre class="code-block">{{ manifest_json }}</pre>
+              {% else %}
+                <p class="muted">Sign the document in Step 02 to generate its JSON manifest.</p>
+              {% endif %}
+            </div>
+            <div>
+              <h4>Ed25519 Public Key (PEM)</h4>
+              {% if key_info.ready %}
+                <pre class="code-block">{{ key_info.public_pem }}</pre>
+                <p class="muted">SHA-256 Fingerprint: <code>{{ key_info.fingerprint }}</code></p>
+              {% else %}
+                <p class="muted">No key pair generated yet.</p>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+      </section>
+    {% endif %}
+
+    <footer>Local academic demonstration · SHA-256 Merkle Tree &amp; Ed25519 OpenXML Integrity Verification</footer>
+  </main>
+
+  <script>
+    (function () {
+      const proofsData = {{ active_proofs | tojson if active_proofs else '{}' }};
+
+      // Toggle custom external DOCX upload input
+      const versionSelect = document.getElementById("verify-version");
+      const customWrap = document.getElementById("custom-file-wrap");
+      if (versionSelect && customWrap) {
+        const syncCustom = () => {
+          customWrap.classList.toggle("hidden", versionSelect.value !== "custom");
+        };
+        versionSelect.addEventListener("change", syncCustom);
+        syncCustom();
+      }
+
+      // Copy buttons
+      document.querySelectorAll(".copy-btn[data-copy]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(btn.dataset.copy || "");
+            const old = btn.textContent;
+            btn.textContent = "Copied";
+            setTimeout(() => { btn.textContent = old; }, 1200);
+          } catch (_) {}
+        });
+      });
+
+      // Tabs
+      const tabButtons = document.querySelectorAll(".tab-btn");
+      const tabPanes = document.querySelectorAll(".tab-pane");
+      function activateTab(tabId) {
+        tabButtons.forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
+        tabPanes.forEach((p) => p.classList.toggle("active", p.id === tabId));
+      }
+      tabButtons.forEach((btn) => {
+        btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+      });
+
+      // Component filter
+      const filterInput = document.getElementById("component-filter");
+      if (filterInput) {
+        filterInput.addEventListener("input", () => {
+          const q = filterInput.value.trim().toLowerCase();
+          document.querySelectorAll("#comp-table tbody tr").forEach((row) => {
+            row.style.display = row.textContent.toLowerCase().includes(q) ? "" : "none";
+          });
+        });
+      }
+
+      // Merkle inclusion proof drawer
+      const drawer = document.getElementById("proof-drawer");
+      const proofLeafName = document.getElementById("proof-leaf-name");
+      const proofLeafHash = document.getElementById("proof-leaf-hash");
+      const proofSteps = document.getElementById("proof-steps");
+      const closeBtn = document.getElementById("close-proof");
+
+      function showProof(idx, name, leafHash) {
+        if (!drawer || !proofSteps) return;
+        const steps = proofsData[String(idx)] || [];
+        proofLeafName.textContent = name || ("Leaf #" + idx);
+        proofLeafHash.textContent = leafHash || "";
+        proofSteps.innerHTML = "";
+
+        if (steps.length === 0) {
+          proofSteps.innerHTML = '<p class="muted">Single-component tree: leaf hash equals the Merkle Root.</p>';
+        } else {
+          steps.forEach((step) => {
+            const card = document.createElement("div");
+            card.className = "proof-step";
+
+            const head = document.createElement("div");
+            head.className = "proof-step-head";
+            const lvl = document.createElement("strong");
+            lvl.textContent = "Level " + step.level + " → " + (step.level + 1);
+            const sibMeta = document.createElement("span");
+            sibMeta.append("Sibling on ");
+            const posStrong = document.createElement("strong");
+            posStrong.textContent = String(step.position || "").toUpperCase();
+            sibMeta.append(posStrong, " (" + (step.sibling_label || "") + ")");
+            if (step.is_self_duplicate) {
+              const dupSpan = document.createElement("span");
+              dupSpan.className = "status-pill ready";
+              dupSpan.textContent = "DUPLICATED SELF";
+              sibMeta.append(" ", dupSpan);
+            }
+            head.append(lvl, sibMeta);
+
+            const hashes = document.createElement("div");
+            hashes.className = "proof-hashes";
+            const sibRow = document.createElement("div");
+            const sibLbl = document.createElement("small");
+            sibLbl.textContent = "Sibling Hash: ";
+            const sibCode = document.createElement("code");
+            sibCode.textContent = step.sibling_hash || "";
+            sibRow.append(sibLbl, sibCode);
+
+            const parRow = document.createElement("div");
+            const parLbl = document.createElement("small");
+            parLbl.textContent = "Parent Hash: ";
+            const parCode = document.createElement("code");
+            parCode.textContent = step.parent_hash || "";
+            parRow.append(parLbl, parCode);
+
+            hashes.append(sibRow, parRow);
+            card.append(head, hashes);
+            proofSteps.appendChild(card);
+          });
+        }
+
+        drawer.classList.remove("hidden");
+        activateTab("tab-tree");
+        drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+
+      document.querySelectorAll("[data-leaf-index]").forEach((el) => {
+        el.addEventListener("click", () => {
+          showProof(el.dataset.leafIndex, el.dataset.leafName, el.dataset.leafHash);
+        });
+      });
+
+      if (closeBtn && drawer) {
+        closeBtn.addEventListener("click", () => drawer.classList.add("hidden"));
+      }
+    })();
+  </script>
+</body>
+</html>
